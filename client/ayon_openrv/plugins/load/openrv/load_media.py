@@ -5,16 +5,22 @@ from __future__ import annotations
 import os
 from typing import ClassVar
 
+import clique
 from ayon_core.lib.transcoding import IMAGE_EXTENSIONS
 from ayon_core.pipeline import load
-from ayon_openrv.api.ocio import (
-    set_group_ocio_active_state,
-    set_group_ocio_colorspace,
+from ayon_openrv.api.ocio import set_group_ocio_colorspace
+from ayon_openrv.api.pipeline import (
+    AYON_ATTR_PREFIX,
+    imprint,
+    imprint_container,
 )
-from ayon_openrv.api.pipeline import imprint_container
 
 import rv
 import rv.extra_commands
+
+# Frame number at the end of a file name, e.g. `name.1001.exr` or
+# `name_1001.exr`. Same as `ayon_core` uses to collect frames of files.
+FRAME_PATTERN = r"[_.](?P<index>(?P<padding>0*)\d+)\.\D+\d?$"
 
 
 class BaseMediaLoader(load.LoaderPlugin):
@@ -187,6 +193,25 @@ class BaseMediaLoader(load.LoaderPlugin):
                 f"New rep name already in source_reps: {new_rep_name}"
             )
 
+        # Each version is its own source node in the switch group. Tag the
+        # version's source with its representation, because tools like the
+        # review desktop activity feed read it from the source in view.
+        # Do this before activating it so the view change sees the data.
+        rep_node = self._get_source_media_rep_node(node, new_rep_name)
+        if rep_node:
+            imprint(
+                rep_node,
+                {
+                    "representation": str(repre_entity["id"]),
+                    "project_name": str(context["project"]["name"]),
+                },
+                prefix=AYON_ATTR_PREFIX,
+            )
+        else:
+            self.log.warning(
+                f"Unable to find the source of version '{new_rep_name}'"
+            )
+
         # activate the new version in the switch group
         rv.commands.setActiveSourceMediaRep(
             node,
@@ -195,9 +220,9 @@ class BaseMediaLoader(load.LoaderPlugin):
         source_rep_name = rv.commands.sourceMediaRep(node)
         self.log.debug(f"New source_rep_name: {source_rep_name}")
 
-        # update colorspace
+        # update colorspace on the source of the version
         representation = context["representation"]
-        self.set_representation_colorspace(node, representation)
+        self.set_representation_colorspace(rep_node or node, representation)
 
         # add data for inventory manager
         rv.commands.setStringProperty(
@@ -209,6 +234,34 @@ class BaseMediaLoader(load.LoaderPlugin):
 
         # Show the version that was switched to
         self._set_view_to_node(node)
+
+        rv.commands.sendInternalEvent(
+            "ayon-source-loaded",
+            str(rep_node or node),
+            self.__class__.__name__,
+        )
+
+    @staticmethod
+    def _get_source_media_rep_node(node, rep_name):
+        """Return the source node of a media representation of the source.
+
+        Args:
+            node (str): A source node of the switch group.
+            rep_name (str): Name of the media representation.
+
+        Returns:
+            Optional[str]: The source node of the media representation.
+
+        """
+        switch_node = rv.commands.sourceMediaRepSwitchNode(node)
+        if not switch_node:
+            return None
+        for name, source_node in rv.commands.sourceMediaRepsAndNodes(
+            switch_node
+        ):
+            if name == rep_name:
+                return source_node
+        return None
 
     def remove(self, container: dict) -> None:  # noqa: PLR6301
         """Remove loaded container."""
@@ -246,7 +299,7 @@ class BaseMediaLoader(load.LoaderPlugin):
         colorspace_data = representation.get("data", {}).get("colorspaceData")
         colorspace = (colorspace_data or {}).get("colorspace")
         if not colorspace:
-            # no publish-time colorspace - resolve from AYON imageio
+            # LBS: no publish-time colorspace - resolve from AYON imageio
             # file rules (settings) against the actual media path
             colorspace = self._colorspace_from_ayon_file_rules(node)
         if not colorspace:
@@ -255,18 +308,15 @@ class BaseMediaLoader(load.LoaderPlugin):
         self.log.info(f"Setting colorspace: {colorspace}")
         group = rv.commands.nodeGroup(node)
 
-        # Enable OCIO for the node and set the colorspace.
-        # Best-effort: without RV's `ocio_source_setup` package the state
-        # toggle raises - the media must still load, so only warn.
+        # Enable OCIO for the node and set the colorspace. A failure here
+        # must not stop the load, otherwise the source is never imprinted
+        # as a container.
         try:
-            set_group_ocio_active_state(group, state=True)
             set_group_ocio_colorspace(group, colorspace)
         except Exception:
-            self.log.warning(
-                "Could not set OCIO colorspace %r for %s "
-                "(is RV's OCIO package loaded?)",
-                colorspace,
-                group,
+            self.log.error(
+                f"Failed to set colorspace '{colorspace}' for {node}."
+                " The media is loaded without the colorspace applied.",
                 exc_info=True,
             )
 
@@ -312,9 +362,34 @@ class FramesLoader(BaseMediaLoader):
 
     @classmethod
     def filepath_from_context(cls, context):
-        return rv.commands.sequenceOfFile(
-            super().filepath_from_context(context)
-        )[0]
+        """Return the representation's frames as an OpenRV file pattern.
+
+        The sequence is assembled from the representation's files instead of
+        `rv.commands.sequenceOfFile`, because the latter only detects
+        sequences of at least five files (`TWK_MIN_SEQUENCE_SIZE`).
+
+        """
+        filepath = super().filepath_from_context(context)
+        filenames = [
+            os.path.basename(repre_file["path"])
+            for repre_file in context["representation"]["files"]
+        ]
+        collections, _ = clique.assemble(
+            filenames,
+            patterns=[FRAME_PATTERN],
+            assume_padded_when_ambiguous=True,
+        )
+        filename = os.path.basename(filepath)
+        for collection in collections:
+            if filename in collection:
+                # e.g. `name.1001-1010%04d.exr`
+                return os.path.join(
+                    os.path.dirname(filepath),
+                    collection.format("{head}{range}{padding}{tail}"),
+                )
+
+        # Single frame or frame number not at the end of the file name
+        return rv.commands.sequenceOfFile(filepath)[0]
 
 
 class MovLoader(BaseMediaLoader):
