@@ -299,7 +299,7 @@ class BaseMediaLoader(load.LoaderPlugin):
         colorspace_data = representation.get("data", {}).get("colorspaceData")
         colorspace = (colorspace_data or {}).get("colorspace")
         if not colorspace:
-            # no publish-time colorspace - resolve from AYON imageio
+            # LBS: no publish-time colorspace - resolve from AYON imageio
             # file rules (settings) against the actual media path
             colorspace = self._colorspace_from_ayon_file_rules(node)
         if not colorspace:
@@ -308,18 +308,15 @@ class BaseMediaLoader(load.LoaderPlugin):
         self.log.info(f"Setting colorspace: {colorspace}")
         group = rv.commands.nodeGroup(node)
 
-        # Enable OCIO for the node and set the colorspace.
-        # Best-effort: without RV's `ocio_source_setup` package the state
-        # toggle raises - the media must still load, so only warn.
+        # Enable OCIO for the node and set the colorspace. A failure here
+        # must not stop the load, otherwise the source is never imprinted
+        # as a container.
         try:
-            set_group_ocio_active_state(group, state=True)
             set_group_ocio_colorspace(group, colorspace)
         except Exception:
-            self.log.warning(
-                "Could not set OCIO colorspace %r for %s "
-                "(is RV's OCIO package loaded?)",
-                colorspace,
-                group,
+            self.log.error(
+                f"Failed to set colorspace '{colorspace}' for {node}."
+                " The media is loaded without the colorspace applied.",
                 exc_info=True,
             )
 
